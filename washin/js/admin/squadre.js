@@ -396,9 +396,47 @@ async function salva(s, btn) {
 }
 
 async function elimina(s) {
-  if (!confirm(`Eliminare la squadra "${s.nome}"? Le assegnazioni ai contratti vengono tolte; gli interventi in agenda restano senza squadra.`)) return
+  // I fogli ore della squadra puntano alla squadra e non possono restare senza
+  // squadra né operatore (check fogli_ore_operatore_o_squadra): quelli stampati
+  // o importati sono storico e bloccano l'eliminazione; quelli annullati si tolgono.
+  const { data: fogli, error: errFogli } = await supabase.from('fogli_ore')
+    .select('id, stato').eq('squadra_id', s.id)
+  if (errFogli && !/squadra_id/.test(errFogli.message || '')) { console.error(errFogli); showToast('Errore lettura fogli ore', 'error'); return }
+  let annullati = (fogli || []).filter(f => f.stato === 'annullato').map(f => f.id)
+  let bloccanti = (fogli || []).filter(f => f.stato !== 'annullato').length
+  if (annullati.length) {
+    // un foglio annullato con ore già registrate è storico anche lui
+    const { data: ore, error: errOre } = await supabase.from('ore_rendicontate')
+      .select('foglio_id').in('foglio_id', annullati)
+    if (errOre) { console.error(errOre); showToast('Errore lettura ore rendicontate', 'error'); return }
+    const conOre = new Set((ore || []).map(o => o.foglio_id))
+    bloccanti += conOre.size
+    annullati = annullati.filter(id => !conOre.has(id))
+  }
+
+  if (bloccanti) {
+    const msg = `La squadra "${s.nome}" non si può eliminare: ha ${bloccanti} ${bloccanti === 1 ? 'foglio ore stampato o importato' : 'fogli ore stampati o importati'}, che vanno conservati.`
+    if (!s.attiva) { alert(msg + '\n\nLa squadra è già disattivata: non compare nelle scelte e nell\'agenda.'); return }
+    if (!confirm(msg + '\n\nVuoi disattivarla? Non comparirà più nelle scelte e nell\'agenda, ma i fogli ore restano.')) return
+    const { error } = await supabase.from('squadre').update({ attiva: false }).eq('id', s.id)
+    if (error) { console.error(error); showToast('Errore disattivazione', 'error'); return }
+    showToast('Squadra disattivata', 'success')
+    await carica()
+    return
+  }
+
+  const extra = annullati.length ? ` Verranno eliminati anche ${annullati.length === 1 ? '1 foglio ore annullato' : annullati.length + ' fogli ore annullati'}.` : ''
+  if (!confirm(`Eliminare la squadra "${s.nome}"? Le assegnazioni ai contratti vengono tolte; gli interventi in agenda restano senza squadra.${extra}`)) return
+  if (annullati.length) {
+    const { error } = await supabase.from('fogli_ore').delete().in('id', annullati)
+    if (error) { console.error(error); showToast('Errore eliminazione fogli annullati', 'error'); return }
+  }
   const { error } = await supabase.from('squadre').delete().eq('id', s.id)
-  if (error) { console.error(error); showToast('Errore eliminazione', 'error'); return }
+  if (error) {
+    console.error(error)
+    showToast(error.code === '23514' ? 'La squadra ha fogli ore collegati: non si può eliminare, disattivala' : 'Errore eliminazione', 'error')
+    return
+  }
   showToast('Squadra eliminata', 'success')
   _sel = null
   await carica()
